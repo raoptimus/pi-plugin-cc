@@ -76,6 +76,59 @@ test("the container's token is exchanged for the real credential on the host", a
   }
 });
 
+test("a run token for an OAuth entry carries the claim pi decodes from it", async () => {
+  const upstream = await startUpstream();
+  const home = fakeHome(upstream.port);
+  const proxy = await startCredentialProxy({
+    homeDir: home,
+    provider: "test-provider",
+    authEntry: { type: "oauth", access: "REAL-ACCESS-TOKEN", refresh: "r", expires: 1, accountId: "acct-123" }
+  });
+  assert.ok(proxy, "an OAuth entry with an account id can be proxied");
+
+  try {
+    // pi's extractAccountId: three dot-separated parts, the middle one a JSON
+    // payload with chatgpt_account_id under the OpenAI auth claim. It is base64
+    // (atob), never base64url, so the claim survives the decode.
+    const parts = proxy.token.split(".");
+    assert.equal(parts.length, 3, "the token has the JWT shape pi decodes");
+    const claims = JSON.parse(Buffer.from(parts[1], "base64").toString("utf8"));
+    assert.equal(
+      claims["https://api.openai.com/auth"].chatgpt_account_id,
+      "acct-123",
+      "the account id pi must send in chatgpt-account-id is readable"
+    );
+
+    // The full token still authenticates: the exchange of run token for the
+    // real credential keeps working through the new shape.
+    const local = proxy.url.replace("host.docker.internal", "127.0.0.1");
+    const response = await fetch(`${local}/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${proxy.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", messages: [] })
+    });
+    assert.equal(response.status, 200);
+    const [call] = upstream.seen;
+    assert.equal(call.authorization, "Bearer REAL-ACCESS-TOKEN", "the real access token is attached on the host");
+    assert.notEqual(proxy.token, "REAL-ACCESS-TOKEN", "the real access token stays out of the container");
+  } finally {
+    await proxy.close();
+    await upstream.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a run token without an account id stays opaque", async () => {
+  const upstream = await startUpstream();
+  const home = fakeHome(upstream.port);
+  const proxy = await startCredentialProxy({ homeDir: home, provider: "test-provider", authEntry: { key: "k" } });
+  assert.ok(proxy);
+  assert.match(proxy.token, /^pi-run-[0-9a-f]+$/, "a key entry keeps the plain opaque token");
+  await proxy.close();
+  await upstream.close();
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
 test("a wrong or missing token never reaches the provider", async () => {
   const upstream = await startUpstream();
   const home = fakeHome(upstream.port);

@@ -579,6 +579,38 @@ export function credentialOf(entry) {
 }
 
 /**
+ * The claim path pi reads the account id out of a codex access token's JWT
+ * payload (`extractAccountId` in its openai-codex-responses module).
+ */
+const OPENAI_AUTH_CLAIM_PATH = "https://api.openai.com/auth";
+
+/**
+ * The masked "API key" the container authenticates with.
+ *
+ * pi's openai-codex-responses API decodes whatever key it was handed as a JWT
+ * and refuses to send anything when `chatgpt_account_id` does not come out of
+ * the payload ("Failed to extract accountId from token"): the account id has
+ * to travel in the `chatgpt-account-id` header of every request. An opaque
+ * `pi-run-<hex>` token therefore killed every codex run through the proxy on
+ * its first request. When the upstream credential carries an account id, the
+ * run token takes the `header.payload.signature` shape that decode expects:
+ * the payload leg repeats the account id — routing data the request must
+ * present anyway — and the signature leg is the random secret `sameToken`
+ * checks. The real access token still never crosses into the container.
+ */
+function maskedRunToken(authEntry) {
+  const secret = crypto.randomBytes(24).toString("hex");
+  const accountId = authEntry?.accountId;
+  if (typeof accountId !== "string" || accountId.length === 0) {
+    return `pi-run-${secret}`;
+  }
+  const payload = Buffer.from(
+    JSON.stringify({ [OPENAI_AUTH_CLAIM_PATH]: { chatgpt_account_id: accountId } })
+  ).toString("base64");
+  return `pi-run.${payload}.${secret}`;
+}
+
+/**
  * Start a proxy for one run.
  *
  * @returns {Promise<{ url: string, token: string, close: () => Promise<void> } | null>}
@@ -606,7 +638,7 @@ export async function startCredentialProxy({
   }
 
   const recorder = createRequestRecorder(jobId);
-  const token = `pi-run-${crypto.randomBytes(24).toString("hex")}`;
+  const token = maskedRunToken(authEntry);
   // The container is told it is talking to a generic endpoint. Which model
   // actually answers is decided here, so an agent cannot quietly move itself to
   // a bigger one — the bill for that arrives on the host, not in the sandbox.
