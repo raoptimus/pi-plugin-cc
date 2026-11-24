@@ -3,6 +3,7 @@ import http from "node:http";
 import https from "node:https";
 import crypto from "node:crypto";
 import path from "node:path";
+import zlib from "node:zlib";
 import { pathToFileURL, URL } from "node:url";
 
 import { runCommand } from "./process.mjs";
@@ -142,6 +143,32 @@ function isJsonMediaType(type) {
 function isEncodedBody(request) {
   const encoding = String(request.headers["content-encoding"] ?? "").toLowerCase().trim();
   return encoding !== "" && encoding !== "identity";
+}
+
+/**
+ * Decoders for the `content-encoding` spellings a client can send with a JSON
+ * body, keyed as they arrive. pi's openai-codex requests carry `zstd`
+ * (`compressRequestBodyZstd` in its bundled client) and fall back to a plain
+ * body where the host zlib lacks zstd — the same refusal-by-omission this
+ * table produces on an older Node. Built from what the host zlib really
+ * exports, so a host that cannot decode still refuses what it cannot read.
+ */
+const REQUEST_BODY_DECODERS = new Map(
+  [
+    ["gzip", (buf) => zlib.gunzipSync(buf)],
+    ["deflate", (buf) => zlib.inflateSync(buf)],
+    ["br", (buf) => zlib.brotliDecompressSync(buf)],
+    ["zstd", (buf) => zlib.zstdDecompressSync(buf)]
+  ].filter(([, decode]) => typeof decode === "function")
+);
+
+/** The decoder for a request's `content-encoding`, or null for a plain body. */
+function requestBodyDecoder(request) {
+  const encoding = String(request.headers["content-encoding"] ?? "").toLowerCase().trim();
+  if (encoding === "" || encoding === "identity") {
+    return null;
+  }
+  return REQUEST_BODY_DECODERS.get(encoding) ?? undefined;
 }
 
 /**
@@ -823,13 +850,15 @@ export async function startCredentialProxy({
     const mediaType = mediaTypeOf(request);
     const opaque = isOpaqueMediaType(mediaType);
     // A body the proxy cannot read is a body it cannot mask, and forwarding it
-    // anyway is the whole mask undone: measured, the same JSON sent with
-    // `content-encoding: gzip` reached the provider exactly as written — its
-    // `model` never rewritten, the declared ceiling never applied. An agent
-    // holding the run token could therefore pick its own model and take the
-    // ceiling off, and the bill would arrive on the host. Refused here rather
-    // than relayed blind, and refused before it is buffered.
-    if (isEncodedBody(request) && !opaque) {
+    // anyway is the whole mask undone: measured, a JSON body sent with an
+    // encoding this host cannot decode reached the provider exactly as written
+    // — its `model` never rewritten, the declared ceiling never applied. An
+    // agent holding the run token could therefore pick its own model and take
+    // the ceiling off, and the bill would arrive on the host. Encodings this
+    // host can decode are read through below; the rest are refused here,
+    // before they are buffered.
+    const decoder = requestBodyDecoder(request);
+    if (isEncodedBody(request) && !opaque && !decoder) {
       refuse(response, 400, "Encoded request bodies are not accepted.");
       request.resume();
       return;
@@ -856,8 +885,17 @@ export async function startCredentialProxy({
         return;
       }
       const raw = Buffer.concat(chunks);
+      let readable = raw;
+      if (decoder) {
+        try {
+          readable = decoder(raw);
+        } catch {
+          refuse(response, 400, "Encoded request body could not be decoded.");
+          return;
+        }
+      }
       try {
-        const payload = raw.length ? JSON.parse(raw.toString("utf8")) : null;
+        const payload = readable.length ? JSON.parse(readable.toString("utf8")) : null;
         if (payload && typeof payload === "object" && "model" in payload) {
           payload.model = realModel;
           restorePromptCacheKey(payload, upstream, token);
@@ -865,6 +903,10 @@ export async function startCredentialProxy({
           // `stream` is read from the payload and nothing else is: without it
           // `ttfb_ms` cannot be read at all, since for a non-streaming request
           // it equals the whole generation.
+          //
+          // What leaves is the decoded, rewritten JSON — a plain body — so the
+          // request's own `content-encoding` stops describing it here.
+          delete headers["content-encoding"];
           forward(Buffer.from(JSON.stringify(payload), "utf8"), payload.stream === true);
           return;
         }
@@ -872,7 +914,7 @@ export async function startCredentialProxy({
         // JSON that is not JSON: the provider would read it no better than this
         // did, unless it is more forgiving than the proxy — which is the same
         // hole again, only quieter.
-        if (isJsonMediaType(mediaType) && raw.length) {
+        if (isJsonMediaType(mediaType) && readable.length) {
           refuse(response, 400, "Request body could not be read as JSON.");
           return;
         }
