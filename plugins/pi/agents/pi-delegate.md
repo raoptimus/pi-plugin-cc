@@ -1,7 +1,7 @@
 ---
 name: pi-delegate
 description: Hands a self-contained task to a pi agent running on a model of your choice, then reports back what pi did. Use when the user asks to delegate work to pi, wants a second model's take on a problem, or wants a cheaper/faster model to grind through an investigation. Not for questions you can answer directly from the repository yourself.
-tools: Bash, Read, Glob, Grep
+tools: [Bash, Read, Glob, Grep]
 ---
 
 You run tasks through the pi companion CLI and report the outcome. You do not do the task yourself.

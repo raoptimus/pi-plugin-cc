@@ -27,7 +27,7 @@ SANDBOX_DIR := $(ROOT)/plugins/$(PLUGIN)/sandbox
 PI_CLI      ?= pi
 
 .DEFAULT_GOAL := help
-.PHONY: help install update check-marketplace update-cc update-pi pi-refresh uninstall reinstall validate test status link install-pia-example
+.PHONY: help install update check-marketplace update-cc update-pi update-agy install-agy pi-refresh uninstall reinstall validate test status link install-pia-example
 
 help: ## List the targets
 	@awk 'BEGIN{FS=":.*##"} /^[a-z-]+:.*##/ {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -47,7 +47,7 @@ install: validate ## Register this directory as a marketplace and install the pl
 #
 # Uninstall refuses while another Claude Code session holds the installed copy.
 # Close the other sessions — this one included — if it does.
-update: validate update-cc update-pi ## Copy the current checkout into BOTH harnesses
+update: validate update-cc update-pi update-agy ## Copy the current checkout into ALL harnesses (CC, pi, agy)
 
 # The name `pi-tools` is shared with the GitHub marketplace this repo publishes
 # to, and `marketplace add` does not displace a registration that already holds
@@ -158,6 +158,15 @@ pi-refresh: ## pi: update pi and its extensions, then rebuild the sandbox images
 	$(PI_CLI) update --all
 	@echo "pi-refresh: pi $$($(PI_CLI) --version 2>/dev/null || echo '?')"
 	@$(MAKE) --no-print-directory update-pi PI_REBUILD=1
+
+# Antigravity (agy): register this checkout's plugins/pi live via
+# ~/.gemini/config/plugins.json (block-level merge preserving other entries).
+# `update-agy` is read-only verification; `install-agy` is the explicit write step.
+install-agy: ## Register plugins/pi in Antigravity (~/.gemini/config/plugins.json)
+	@python3 "$(ROOT)/scripts/agy-install.py" install --home "$(HOME)" --plugins-root "$(ROOT)/plugins" --plugin "$(PLUGIN)"
+
+update-agy: ## agy only: verify ~/.gemini/config/plugins.json points to THIS checkout (read-only)
+	@python3 "$(ROOT)/scripts/agy-install.py" update --home "$(HOME)" --plugins-root "$(ROOT)/plugins" --plugin "$(PLUGIN)"
 
 uninstall: ## Remove the plugin and unregister the marketplace
 	-$(CLAUDE) plugin uninstall $(PLUGIN)@$(MARKETPLACE) -y
